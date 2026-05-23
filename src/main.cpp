@@ -1,13 +1,9 @@
-// base class GxEPD2_GFX can be used to pass references or pointers to the display
-// instance as parameter, uses ~1.2k more code
-// enable or disable GxEPD2_GFX base class
-#define ENABLE_GxEPD2_GFX 0
-
 #include <Arduino.h>
+#include <LittleFS.h>
 #include <GxEPD2_BW.h>
 #include <GxEPD2_3C.h>
 #include <GxEPD2_4C.h>
-#include <Fonts/FreeMonoBold9pt7b.h>
+#include <memory>
 
 // ESP32 CS(SS)=5,SCL(SCK)=18,SDA(MOSI)=23,BUSY=4,RES(RST)=17,DC=16
 #define CS_PIN (5)
@@ -20,153 +16,125 @@ GxEPD2_3C<GxEPD2_420c_GDEY042Z98, GxEPD2_420c_GDEY042Z98::HEIGHT>
   display(GxEPD2_420c_GDEY042Z98(/*CS=5*/ CS_PIN, /*DC=*/ DC_PIN,
                   /*RES=*/ RES_PIN, /*BUSY=*/ BUSY_PIN));
 
-// Pinbelegung siehe README.md im Projektordner.
+static uint16_t readU16(const uint8_t* ptr) {
+  return static_cast<uint16_t>(ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8));
+}
 
-const char HelloWorld[] = "Hello World!";
-const char HelloWeACtStudio[] = "WeAct Studio";
+static uint32_t readU32(const uint8_t* ptr) {
+  return static_cast<uint32_t>(ptr[0]) |
+         (static_cast<uint32_t>(ptr[1]) << 8) |
+         (static_cast<uint32_t>(ptr[2]) << 16) |
+         (static_cast<uint32_t>(ptr[3]) << 24);
+}
 
-void helloWorld();
-void helloFullScreenPartialMode();
-void showPartialUpdate();
+static uint16_t mapBmpPixelToEpaperColor(uint8_t blue, uint8_t green, uint8_t red) {
+  const uint16_t luminance = static_cast<uint16_t>((30u * red + 59u * green + 11u * blue) / 100u);
+  if (red > 150 && red > green + 35 && red > blue + 35) {
+    return GxEPD_RED;
+  }
+  if (luminance < 110) {
+    return GxEPD_BLACK;
+  }
+  return GxEPD_WHITE;
+}
+
+static bool showBmp3Color(const char* path) {
+  File file = LittleFS.open(path, "r");
+  if (!file) {
+    return false;
+  }
+
+  uint8_t header[54];
+  if (file.read(header, sizeof(header)) != static_cast<size_t>(sizeof(header))) {
+    return false;
+  }
+
+  if (header[0] != 'B' || header[1] != 'M') {
+    return false;
+  }
+
+  const uint32_t pixelOffset = readU32(&header[10]);
+  const uint32_t dibSize = readU32(&header[14]);
+  const int32_t rawWidth = static_cast<int32_t>(readU32(&header[18]));
+  const int32_t rawHeight = static_cast<int32_t>(readU32(&header[22]));
+  const uint16_t planes = readU16(&header[26]);
+  const uint16_t bitsPerPixel = readU16(&header[28]);
+  const uint32_t compression = readU32(&header[30]);
+
+  if (dibSize < 40 || planes != 1 || bitsPerPixel != 24 || compression != 0 ||
+      rawWidth <= 0 || rawHeight == 0) {
+    return false;
+  }
+
+  const bool bottomUp = rawHeight > 0;
+  const uint16_t width = static_cast<uint16_t>(rawWidth);
+  const uint16_t height = static_cast<uint16_t>(rawHeight > 0 ? rawHeight : -rawHeight);
+  const size_t srcRowBytes = ((static_cast<size_t>(width) * 3u + 3u) / 4u) * 4u;
+
+  std::unique_ptr<uint8_t[]> row(new uint8_t[srcRowBytes]);
+
+  file.seek(pixelOffset, SeekSet);
+  display.setRotation(1);
+  display.setFullWindow();
+  const int16_t outW = display.width();
+  const int16_t outH = display.height();
+  const uint16_t drawW = (static_cast<uint32_t>(width) * outH <= static_cast<uint32_t>(height) * outW)
+                             ? static_cast<uint16_t>((static_cast<uint32_t>(width) * outH) / height)
+                             : static_cast<uint16_t>(outW);
+  const uint16_t drawH = (static_cast<uint32_t>(width) * outH <= static_cast<uint32_t>(height) * outW)
+                             ? static_cast<uint16_t>(outH)
+                             : static_cast<uint16_t>((static_cast<uint32_t>(height) * outW) / width);
+  const int16_t offsetX = (outW - static_cast<int16_t>(drawW)) / 2;
+  const int16_t offsetY = (outH - static_cast<int16_t>(drawH)) / 2;
+
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    int32_t lastSrcRow = -1;
+    for (int16_t y = 0; y < static_cast<int16_t>(drawH); ++y) {
+      const uint16_t srcY = static_cast<uint16_t>((static_cast<uint32_t>(y) * height) / drawH);
+      if (static_cast<int32_t>(srcY) != lastSrcRow) {
+        const uint32_t fileRow = bottomUp ? (height - 1u - srcY) : srcY;
+        if (!file.seek(pixelOffset + (fileRow * srcRowBytes), SeekSet)) {
+          return false;
+        }
+        if (file.read(row.get(), srcRowBytes) != srcRowBytes) {
+          return false;
+        }
+        lastSrcRow = static_cast<int32_t>(srcY);
+      }
+
+      for (int16_t x = 0; x < static_cast<int16_t>(drawW); ++x) {
+        const uint16_t srcX = static_cast<uint16_t>((static_cast<uint32_t>(x) * width) / drawW);
+        const uint8_t* pixel = row.get() + (static_cast<size_t>(srcX) * 3u);
+        const uint16_t color = mapBmpPixelToEpaperColor(pixel[0], pixel[1], pixel[2]);
+        if (color != GxEPD_WHITE) {
+          display.drawPixel(offsetX + x, offsetY + y, color);
+        }
+      }
+    }
+  } while (display.nextPage());
+
+  return true;
+}
+
+static void showImageScreen() {
+  if (!showBmp3Color("/schnegge.bmp")) {
+    display.setRotation(1);
+    display.setFullWindow();
+    display.firstPage();
+    do {
+      display.fillScreen(GxEPD_WHITE);
+    } while (display.nextPage());
+  }
+}
 
 void setup() {
+  Serial.begin(115200);
+  LittleFS.begin(true);
   display.init(115200, true, 50, false);
-  helloWorld();
-  helloFullScreenPartialMode();
-  delay(1000);
-  if (display.epd2.hasFastPartialUpdate) {
-    showPartialUpdate();
-    delay(1000);
-  }
+  showImageScreen();
   display.hibernate();
-}
-
-void helloWorld() {
-  display.setRotation(1);
-  display.setFont(&FreeMonoBold9pt7b);
-  display.setTextColor(GxEPD_BLACK);
-  int16_t tbx, tby;
-  uint16_t tbw, tbh;
-  display.getTextBounds(HelloWorld, 0, 0, &tbx, &tby, &tbw, &tbh);
-  // Center the bounding box by transposition of the origin.
-  uint16_t x = ((display.width() - tbw) / 2) - tbx;
-  uint16_t y = ((display.height() - tbh) / 2) - tby;
-  display.setFullWindow();
-  display.firstPage();
-  do {
-    display.fillScreen(GxEPD_WHITE);
-    display.setCursor(x, y - tbh);
-    display.print(HelloWorld);
-    display.setTextColor(display.epd2.hasColor ? GxEPD_RED : GxEPD_BLACK);
-    display.getTextBounds(HelloWeACtStudio, 0, 0, &tbx, &tby, &tbw, &tbh);
-    x = ((display.width() - tbw) / 2) - tbx;
-    display.setCursor(x, y + tbh);
-    display.print(HelloWeACtStudio);
-  } while (display.nextPage());
-}
-
-void helloFullScreenPartialMode() {
-  const char fullscreen[] = "full screen update";
-  const char fpm[] = "fast partial mode";
-  const char spm[] = "slow partial mode";
-  const char npm[] = "no partial mode";
-  display.setPartialWindow(0, 0, display.width(), display.height());
-  display.setRotation(1);
-  display.setFont(&FreeMonoBold9pt7b);
-  if (display.epd2.WIDTH < 104) display.setFont(nullptr);
-  if ((display.epd2.panel == GxEPD2::GDEY029F51H) ||
-      (display.epd2.panel == GxEPD2::GDEM0154F51H))
-    display.setTextColor(GxEPD_YELLOW);
-  else
-    display.setTextColor(GxEPD_BLACK);
-  const char* updatemode;
-  if (display.epd2.hasFastPartialUpdate) {
-    updatemode = fpm;
-  } else if (display.epd2.hasPartialUpdate) {
-    updatemode = spm;
-  } else {
-    updatemode = npm;
-  }
-  // Do this outside of the loop.
-  int16_t tbx, tby;
-  uint16_t tbw, tbh;
-  // Center update text.
-  display.getTextBounds(fullscreen, 0, 0, &tbx, &tby, &tbw, &tbh);
-  uint16_t utx = ((display.width() - tbw) / 2) - tbx;
-  uint16_t uty = ((display.height() / 4) - tbh / 2) - tby;
-  // Center update mode.
-  display.getTextBounds(updatemode, 0, 0, &tbx, &tby, &tbw, &tbh);
-  uint16_t umx = ((display.width() - tbw) / 2) - tbx;
-  uint16_t umy = ((display.height() * 3 / 4) - tbh / 2) - tby;
-  // Center HelloWorld.
-  display.getTextBounds(HelloWorld, 0, 0, &tbx, &tby, &tbw, &tbh);
-  uint16_t hwx = ((display.width() - tbw) / 2) - tbx;
-  uint16_t hwy = ((display.height() - tbh) / 2) - tby;
-  display.firstPage();
-  do {
-    display.fillScreen(GxEPD_WHITE);
-    display.setCursor(hwx, hwy);
-    display.print(HelloWorld);
-    display.setCursor(utx, uty);
-    display.print(fullscreen);
-    display.setCursor(umx, umy);
-    display.print(updatemode);
-  } while (display.nextPage());
-}
-
-void showPartialUpdate() {
-  // Some useful background.
-  helloWorld();
-
-  // Use asymmetric values for test.
-  uint16_t box_x = 10;
-  uint16_t box_y = 15;
-  uint16_t box_w = 70;
-  uint16_t box_h = 20;
-  uint16_t cursor_y = box_y + box_h - 6;
-  if (display.epd2.WIDTH < 104) cursor_y = box_y + 6;
-  float value = 13.95;
-  uint16_t incr = display.epd2.hasFastPartialUpdate ? 1 : 3;
-  display.setFont(&FreeMonoBold9pt7b);
-  if (display.epd2.WIDTH < 104) display.setFont(nullptr);
-  display.setTextColor(GxEPD_BLACK);
-
-  // Show where the update box is.
-  for (uint16_t r = 0; r < 4; r++) {
-    display.setRotation(r);
-    display.setPartialWindow(box_x, box_y, box_w, box_h);
-    display.firstPage();
-    do {
-      display.fillRect(box_x, box_y, box_w, box_h, GxEPD_BLACK);
-    } while (display.nextPage());
-    delay(2000);
-    display.firstPage();
-    do {
-      display.fillRect(box_x, box_y, box_w, box_h, GxEPD_WHITE);
-    } while (display.nextPage());
-    delay(1000);
-  }
-
-  // Show updates in the update box.
-  for (uint16_t r = 0; r < 4; r++) {
-    display.setRotation(r);
-    display.setPartialWindow(box_x, box_y, box_w, box_h);
-    for (uint16_t i = 1; i <= 10; i += incr) {
-      display.firstPage();
-      do {
-        display.fillRect(box_x, box_y, box_w, box_h, GxEPD_WHITE);
-        display.setCursor(box_x, cursor_y);
-        display.print(value * i, 2);
-      } while (display.nextPage());
-      delay(500);
-    }
-    delay(1000);
-    display.firstPage();
-    do {
-      display.fillRect(box_x, box_y, box_w, box_h, GxEPD_WHITE);
-    } while (display.nextPage());
-    delay(1000);
-  }
 }
 
 void loop() {

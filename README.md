@@ -14,3 +14,5 @@
 ## Hinweise
 
 - Betrieb mit 3.3V.
+- Hardware-Dokumentation: [WeActStudio.EpaperModule](https://github.com/WeActStudio/WeActStudio.EpaperModule/tree/master)
+- Nach dem normalen Firmware-Upload zusätzlich `platformio run --target uploadfs` ausführen.
